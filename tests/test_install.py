@@ -390,6 +390,31 @@ def test_an_exported_cdpath_does_not_move_the_checkout(
     )
 
 
+@pytest.mark.parametrize(
+    "missing", ["skills/semantic-twins/SKILL.md", "agents/semantic-twin-hunter.md"]
+)
+def test_a_checkout_missing_a_deployed_file_leaves_the_deployment_untouched(
+    fake_home: FakeHome,
+    tmp_path: Path,
+    missing: str,
+):
+    # Symlink mode links to whatever path it is handed, so a checkout that
+    # lacks a file it deploys replaced a working deployment with one that
+    # lacks it -- and still reported success.
+    checkout = tmp_path / "checkout"
+    _copy_real_checkout(checkout)
+    install_sh = checkout / "scripts" / "install.sh"
+    first = _run_installer(install_sh, fake_home.path, "--mode", "copy")
+    assert first.returncode == 0, first.stderr
+    (checkout / missing).unlink()
+
+    result = _run_installer(install_sh, fake_home.path, "--mode", "symlink")
+
+    assert result.returncode != 0
+    assert not _skill_dest(fake_home.path).is_symlink()
+    assert not _agent_dest(fake_home.path).is_symlink()
+
+
 @pytest.mark.skipif(
     hasattr(os, "geteuid") and os.geteuid() == 0,
     reason="root bypasses directory permission checks",

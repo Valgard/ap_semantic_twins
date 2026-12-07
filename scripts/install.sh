@@ -264,6 +264,15 @@ if [ "$check_only" -eq 1 ]; then
     exit "$status"
 fi
 
+# Symlink mode links to whatever path it is handed, so a checkout lacking a
+# file it deploys would replace a working deployment with one that lacks it.
+for source in "$SKILL_SRC/SKILL.md" "$REPO/agents/semantic-twin-hunter.md"; do
+    if [ ! -f "$source" ]; then
+        echo "install.sh refuses to deploy from $REPO: $source is missing" >&2
+        exit 1
+    fi
+done
+
 mkdir -p "$HOME/.claude/skills" "$HOME/.claude/agents"
 
 # Before anything is deleted, make sure no `rm -rf` below reaches into the
