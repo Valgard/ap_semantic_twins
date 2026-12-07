@@ -1,8 +1,9 @@
 import os
 import shutil
 import subprocess
+import sys
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -38,9 +39,11 @@ def _run_installer(
     *args: str,
     cwd: Path | None = None,
     cdpath: str | None = None,
+    prefix: Sequence[str] = (),
 ) -> "subprocess.CompletedProcess[str]":
-    """Run `install_sh` with HOME set to `home`; `install_sh` may be relative
-    to `cwd`. An exported CDPATH is dropped unless `cdpath` sets one.
+    """Run `install_sh` with HOME set to `home`, behind the command `prefix`
+    if one is given; `install_sh` may be relative to `cwd`. An exported
+    CDPATH is dropped unless `cdpath` sets one.
 
     Cases that probe the guards pass a copied checkout's installer, never this
     repository's own: with a guard broken, the installer deletes the checkout
@@ -52,7 +55,7 @@ def _run_installer(
     if cdpath is not None:
         env["CDPATH"] = cdpath
     return subprocess.run(
-        [str(install_sh), *args],
+        [*prefix, str(install_sh), *args],
         cwd=cwd,
         env=env,
         capture_output=True,
@@ -260,6 +263,60 @@ def test_a_destination_inside_the_checkout_refuses(
     marker = (checkout / source).read_text()
 
     result = _run_installer(checkout / "scripts" / "install.sh", fake_home.path)
+
+    assert result.returncode != 0
+    assert "overlaps the checkout" in result.stderr
+    assert (checkout / source).read_text() == marker
+
+
+def _bind_mount_prefix() -> list[str] | None:
+    """A command prefix that runs the rest of its arguments in a private mount
+    namespace after `mount --bind "$1" "$2"` -- or None where no such
+    namespace can be made: anything but Linux, or a Linux that refuses user
+    namespaces (a container needs --privileged)."""
+    if not sys.platform.startswith("linux") or shutil.which("unshare") is None:
+        return None
+    unshare = ["unshare", "--mount"]
+    if os.geteuid() != 0:
+        unshare[1:1] = ["--user", "--map-root-user"]
+    probe = subprocess.run([*unshare, "true"], capture_output=True, check=False)
+    if probe.returncode != 0:
+        return None
+    script = 'mount --bind "$1" "$2" && shift 2 && exec "$@"'
+    return [*unshare, "sh", "-c", script, "sh"]
+
+
+@pytest.mark.parametrize(
+    ("mounted_dir", "source"),
+    [
+        ("agents", "agents/semantic-twin-hunter.md"),
+        ("skills", "skills/semantic-twins/SKILL.md"),
+    ],
+)
+def test_a_destination_mounted_from_the_checkout_refuses(
+    fake_home: FakeHome,
+    tmp_path: Path,
+    mounted_dir: str,
+    source: str,
+):
+    # A bind mount -- a devcontainer mounting the checkout's agents/ onto
+    # ~/.claude/agents, say -- makes a destination the checkout's own source
+    # with no path between them: the mount point is the checkout's directory,
+    # yet walking up from it never meets the checkout.
+    prefix = _bind_mount_prefix()
+    if prefix is None:
+        pytest.skip("needs bind mounts in a private mount namespace (Linux)")
+    checkout = tmp_path / "checkout"
+    _copy_real_checkout(checkout)
+    mount_point = fake_home.path / ".claude" / mounted_dir
+    mount_point.mkdir(parents=True)
+    marker = (checkout / source).read_text()
+
+    result = _run_installer(
+        checkout / "scripts" / "install.sh",
+        fake_home.path,
+        prefix=[*prefix, str(checkout / mounted_dir), str(mount_point)],
+    )
 
     assert result.returncode != 0
     assert "overlaps the checkout" in result.stderr

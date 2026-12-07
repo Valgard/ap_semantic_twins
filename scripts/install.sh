@@ -15,6 +15,7 @@ REPO="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 # The repository is a Claude Code plugin: the skill lives under
 # skills/semantic-twins/, the agent at the plugin root's agents/.
 SKILL_SRC="$REPO/skills/semantic-twins"
+AGENT_SRC="$REPO/agents/semantic-twin-hunter.md"
 SKILL_DEST="$HOME/.claude/skills/semantic-twins"
 AGENT_DEST="$HOME/.claude/agents/semantic-twin-hunter.md"
 DEFAULT_MODE=symlink
@@ -244,7 +245,7 @@ if [ "$check_only" -eq 1 ]; then
         status=1
     elif [ -L "$AGENT_DEST" ]; then
         agent_target="$(resolve_file_symlink "$AGENT_DEST")"
-        expected_agent_target="$REPO/agents/semantic-twin-hunter.md"
+        expected_agent_target="$AGENT_SRC"
         if [ "$agent_target" = "$expected_agent_target" ]; then
             echo "agent: symlink, cannot drift"
         else
@@ -257,7 +258,7 @@ if [ "$check_only" -eq 1 ]; then
     elif [ "$mode_given" -eq 1 ] && [ "$mode" = symlink ]; then
         echo "drift: agent deployed as copy, symlink requested" >&2
         status=1
-    elif check_diff "-q" "$REPO/agents/semantic-twin-hunter.md" "$AGENT_DEST" "semantic-twin-hunter.md"; then
+    elif check_diff "-q" "$AGENT_SRC" "$AGENT_DEST" "semantic-twin-hunter.md"; then
         echo "agent: copy in sync"
     fi
 
@@ -266,7 +267,7 @@ fi
 
 # Symlink mode links to whatever path it is handed, so a checkout lacking a
 # file it deploys would replace a working deployment with one that lacks it.
-for source in "$SKILL_SRC/SKILL.md" "$REPO/agents/semantic-twin-hunter.md"; do
+for source in "$SKILL_SRC/SKILL.md" "$AGENT_SRC"; do
     if [ ! -f "$source" ]; then
         echo "install.sh refuses to deploy from $REPO: $source is missing" >&2
         exit 1
@@ -282,7 +283,10 @@ mkdir -p "$HOME/.claude/skills" "$HOME/.claude/agents"
 # the destination itself does not count as what it points to: `rm -rf`
 # removes the link without following it, so an earlier symlink-mode
 # deployment into REPO -- or, from before the plugin layout, onto REPO
-# itself -- is no overlap.
+# itself -- is no overlap. A bind mount, finally, makes a destination one of
+# the checkout's own directories with no path between them -- walking up from
+# the mount point never meets the checkout -- so a destination that is one of
+# the sources overlaps as well.
 for dest in "$SKILL_DEST" "$AGENT_DEST"; do
     # An assignment of its own, so a failing `cd` stops the script: sharing
     # one with another command substitution, the last one's status decides,
@@ -291,8 +295,12 @@ for dest in "$SKILL_DEST" "$AGENT_DEST"; do
         echo "install.sh cannot resolve $(dirname "$dest"), so it cannot rule out that replacing $dest deletes the checkout; nothing was deleted" >&2
         exit 1
     }
-    if { [ ! -L "$dest" ] && is_at_or_below "$REPO" "$dest"; } ||
-        is_at_or_below "$dest_parent" "$REPO"; then
+    if is_at_or_below "$dest_parent" "$REPO" || {
+        [ ! -L "$dest" ] && {
+            is_at_or_below "$REPO" "$dest" ||
+                [ "$dest" -ef "$SKILL_SRC" ] || [ "$dest" -ef "$AGENT_SRC" ]
+        }
+    }; then
         echo "install.sh refuses to replace $dest: it overlaps the checkout at $REPO" >&2
         exit 1
     fi
@@ -310,7 +318,7 @@ trap 'rm -rf "$stage"' EXIT
 
 if [ "$mode" = symlink ]; then
     ln -sfn "$SKILL_SRC" "$stage/skill"
-    ln -sfn "$REPO/agents/semantic-twin-hunter.md" "$stage/agent"
+    ln -sfn "$AGENT_SRC" "$stage/agent"
 else
     mkdir -p "$stage/skill/scripts"
     cp "$SKILL_SRC/SKILL.md" "$stage/skill/SKILL.md"
@@ -318,7 +326,7 @@ else
     for script_name in "${DEPLOYED_SCRIPTS[@]}"; do
         cp "$SKILL_SRC/scripts/$script_name" "$stage/skill/scripts/$script_name"
     done
-    cp "$REPO/agents/semantic-twin-hunter.md" "$stage/agent"
+    cp "$AGENT_SRC" "$stage/agent"
 fi
 
 # The new tree is complete. Swap each destination individually so a failure
