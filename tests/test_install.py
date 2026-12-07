@@ -37,9 +37,10 @@ def _run_installer(
     home: Path | str,
     *args: str,
     cwd: Path | None = None,
+    cdpath: str | None = None,
 ) -> "subprocess.CompletedProcess[str]":
     """Run `install_sh` with HOME set to `home`; `install_sh` may be relative
-    to `cwd`.
+    to `cwd`. An exported CDPATH is dropped unless `cdpath` sets one.
 
     Cases that probe the guards pass a copied checkout's installer, never this
     repository's own: with a guard broken, the installer deletes the checkout
@@ -47,6 +48,9 @@ def _run_installer(
     """
     env = os.environ.copy()
     env["HOME"] = str(home)
+    env.pop("CDPATH", None)
+    if cdpath is not None:
+        env["CDPATH"] = cdpath
     return subprocess.run(
         [str(install_sh), *args],
         cwd=cwd,
@@ -358,6 +362,28 @@ def test_reinstalling_over_a_pre_plugin_deployment_succeeds(
 
     assert result.returncode == 0, result.stderr
     _assert_checkout_intact(checkout, uncommitted)
+    assert (
+        Path(os.readlink(_skill_dest(fake_home.path)))
+        == (checkout / "skills" / "semantic-twins").resolve()
+    )
+
+
+def test_an_exported_cdpath_does_not_move_the_checkout(
+    fake_home: FakeHome,
+    tmp_path: Path,
+):
+    # Run as `scripts/install.sh` (no leading ./), the script's `cd` into its
+    # own checkout takes a relative operand that bash looks up in CDPATH, and
+    # a matching entry makes `cd` print the directory into REPO. Both guards
+    # then compared a two-line path, and the deployed link pointed nowhere.
+    checkout = tmp_path / "checkout"
+    _copy_real_checkout(checkout)
+
+    result = _run_installer(
+        Path("scripts") / "install.sh", fake_home.path, cwd=checkout, cdpath="."
+    )
+
+    assert result.returncode == 0, result.stderr
     assert (
         Path(os.readlink(_skill_dest(fake_home.path)))
         == (checkout / "skills" / "semantic-twins").resolve()

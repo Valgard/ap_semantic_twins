@@ -3,6 +3,11 @@
 # The repo stays the source of truth in both modes.
 set -euo pipefail
 shopt -s nullglob
+# With CDPATH exported, `cd` looks up an operand that does not start with /,
+# ./ or ../ in it and prints where it landed -- into whatever command
+# substitution surrounds it. REPO, computed from a script path like
+# scripts/install.sh, would become two lines long, or name another directory.
+unset CDPATH
 
 : "${HOME:?HOME must be set and non-empty}"
 
