@@ -27,20 +27,42 @@ usage() {
     exit 2
 }
 
+# Succeeds when $1 is the path $2 or lies below it; a $2 that does not exist
+# never matches, and $2 is followed if it is a symlink. Compares by file
+# identity (`-ef`: same device and inode), not by spelling: one directory has
+# many spellings -- in another letter case on a case-insensitive filesystem,
+# through a symlinked parent -- and `pwd -P` resolves only the symlinks. The
+# walk up is lexical, so $1 must be a physical absolute path (from `pwd -P`).
+# It trims with a parameter expansion, not `dirname`: called from `if`
+# conditions, a failing command would not stop the script under `set -e`,
+# and the walk would end early with the answer "not below".
+is_at_or_below() {
+    local path="$1"
+    case "$path" in
+        /*) ;;
+        *)
+            echo "install.sh: internal error: $path is not an absolute path" >&2
+            exit 1
+            ;;
+    esac
+    while ! [ "$path" -ef "$2" ]; do
+        [ "$path" != / ] || return 1
+        path="${path%/*}"
+        path="${path:-/}"
+    done
+}
+
 # A wrong REPO must never reach rm -rf. Invoked through a symlink to the
 # checkout, a logical `cd` would make REPO the symlink path instead of the
-# repository; `cd -P` resolves through it. A full checkout cloned or copied
-# to $SKILL_DEST by hand has no symlink to resolve, so REPO lies inside the
-# deployed tree and `rm -rf "$SKILL_DEST"` would delete the checkout itself
-# -- silently, with exit 0. This guard is the categorical backstop for that
-# and any other way REPO could end up under ~/.claude.
-home_real="$(cd -P "$HOME" 2>/dev/null && pwd -P)" || home_real="$HOME"
-case "$REPO" in
-    "$home_real/.claude" | "$home_real/.claude"/*)
-        echo "install.sh must be run from the repository checkout, not from a deployed copy under $home_real/.claude ($REPO)" >&2
-        exit 1
-        ;;
-esac
+# repository; `cd -P` resolves through it. A checkout under ~/.claude -- cloned
+# to $SKILL_DEST by hand, say -- is refused here in every mode, --check
+# included, before any argument is parsed. What this cannot see, a checkout
+# outside ~/.claude that a destination still reaches through a symlinked
+# directory, the overlap check before the first deletion refuses.
+if is_at_or_below "$REPO" "$HOME/.claude"; then
+    echo "install.sh must be run from the repository checkout outside $HOME/.claude, not from $REPO" >&2
+    exit 1
+fi
 
 mode="$DEFAULT_MODE"
 mode_given=0
@@ -238,6 +260,29 @@ if [ "$check_only" -eq 1 ]; then
 fi
 
 mkdir -p "$HOME/.claude/skills" "$HOME/.claude/agents"
+
+# Before anything is deleted, make sure no `rm -rf` below reaches into the
+# checkout, in either direction: a checkout at or below a destination goes
+# with that destination, and a destination inside the checkout is part of it
+# -- as when ~/.claude/agents links into the checkout's agents/. A symlink at
+# the destination itself does not count as what it points to: `rm -rf`
+# removes the link without following it, so an earlier symlink-mode
+# deployment into REPO -- or, from before the plugin layout, onto REPO
+# itself -- is no overlap.
+for dest in "$SKILL_DEST" "$AGENT_DEST"; do
+    # An assignment of its own, so a failing `cd` stops the script: sharing
+    # one with another command substitution, the last one's status decides,
+    # and the check would go on with a made-up path.
+    dest_parent="$(cd -P "$(dirname "$dest")" && pwd -P)" || {
+        echo "install.sh cannot resolve $(dirname "$dest"), so it cannot rule out that replacing $dest deletes the checkout; nothing was deleted" >&2
+        exit 1
+    }
+    if { [ ! -L "$dest" ] && is_at_or_below "$REPO" "$dest"; } ||
+        is_at_or_below "$dest_parent" "$REPO"; then
+        echo "install.sh refuses to replace $dest: it overlaps the checkout at $REPO" >&2
+        exit 1
+    fi
+done
 
 # Build the new deployment in a staging directory beside the real
 # destinations, entirely before either of them is touched. A failing `cp` or

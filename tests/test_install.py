@@ -32,6 +32,31 @@ def _tamper(path: Path, content: str) -> None:
     path.write_text(content)
 
 
+def _run_installer(
+    install_sh: Path | str,
+    home: Path | str,
+    *args: str,
+    cwd: Path | None = None,
+) -> "subprocess.CompletedProcess[str]":
+    """Run `install_sh` with HOME set to `home`; `install_sh` may be relative
+    to `cwd`.
+
+    Cases that probe the guards pass a copied checkout's installer, never this
+    repository's own: with a guard broken, the installer deletes the checkout
+    it runs from, or a file inside it.
+    """
+    env = os.environ.copy()
+    env["HOME"] = str(home)
+    return subprocess.run(
+        [str(install_sh), *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 class FakeHome(NamedTuple):
     """A fresh fake `$HOME` plus a helper that invokes install.sh against it."""
 
@@ -47,14 +72,8 @@ def fake_home(tmp_path: Path) -> FakeHome:
     def run(
         *args: str, home_override: str | None = None
     ) -> "subprocess.CompletedProcess[str]":
-        env = os.environ.copy()
-        env["HOME"] = home_override if home_override is not None else str(home)
-        return subprocess.run(
-            [INSTALL_SH, *args],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
+        return _run_installer(
+            INSTALL_SH, home_override if home_override is not None else home, *args
         )
 
     return FakeHome(path=home, run=run)
@@ -87,15 +106,7 @@ def test_running_installer_through_a_symlinked_checkout_links_the_real_one(
     alias = tmp_path / "checkout-alias"
     alias.symlink_to(REPO_ROOT)
 
-    env = os.environ.copy()
-    env["HOME"] = str(fake_home.path)
-    result = subprocess.run(
-        [str(alias / "scripts" / "install.sh")],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = _run_installer(alias / "scripts" / "install.sh", fake_home.path)
 
     assert result.returncode == 0
     skill_dest = _skill_dest(fake_home.path)
@@ -119,32 +130,265 @@ def test_running_installer_from_a_real_checkout_placed_under_claude_refuses(
 ):
     # A real checkout placed directly at $HOME/.claude/skills/semantic-twins
     # (cloned or copied there by hand, never installed through this script)
-    # has no symlink for `cd -P` to resolve, so REPO physically equals
-    # SKILL_DEST. Without the categorical guard, running install.sh from
-    # there would make `rm -rf "$SKILL_DEST"` delete this very checkout and
-    # replace it with a dangling link into the deleted tree -- silently,
-    # with exit 0.
+    # is SKILL_DEST itself, so `rm -rf "$SKILL_DEST"` would delete this very
+    # checkout. The guard against running from under ~/.claude refuses it
+    # before any argument is parsed.
     skill_dest = _skill_dest(fake_home.path)
     _copy_real_checkout(skill_dest)
     marker_file = skill_dest / "skills" / "semantic-twins" / "SKILL.md"
     marker = marker_file.read_text()
 
-    deployed_install_sh = str(skill_dest / "scripts" / "install.sh")
-    env = os.environ.copy()
-    env["HOME"] = str(fake_home.path)
-    result = subprocess.run(
-        [deployed_install_sh],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = _run_installer(skill_dest / "scripts" / "install.sh", fake_home.path)
 
     assert result.returncode != 0
     assert "must be run from the repository checkout" in result.stderr
     assert skill_dest.is_dir()
     assert not skill_dest.is_symlink()
     assert marker_file.read_text() == marker
+
+
+def _checkout_with_uncommitted_work(checkout: Path) -> Path:
+    _copy_real_checkout(checkout)
+    uncommitted = checkout / "UNCOMMITTED.txt"
+    uncommitted.write_text("work in progress\n")
+    return uncommitted
+
+
+def _assert_checkout_intact(checkout: Path, uncommitted: Path) -> None:
+    assert checkout.is_dir()
+    assert not checkout.is_symlink()
+    assert uncommitted.read_text() == "work in progress\n"
+
+
+def _link(link: Path, target: Path) -> None:
+    target.mkdir(parents=True, exist_ok=True)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target)
+
+
+def _skip_unless_case_insensitive(directory: Path) -> None:
+    probe = directory / "case-probe"
+    probe.mkdir()
+    try:
+        if not (directory / "CASE-PROBE").exists():
+            pytest.skip("needs a case-insensitive filesystem")
+    finally:
+        probe.rmdir()
+
+
+def test_a_checkout_at_the_destination_through_a_symlinked_claude_dir_refuses(
+    fake_home: FakeHome,
+    tmp_path: Path,
+):
+    # ~/.claude is a symlink into a dotfiles directory, and a checkout sits at
+    # $HOME/.claude/skills/semantic-twins. It resolves physically into the
+    # dotfiles directory, where a comparison with the spelling
+    # "$HOME/.claude" never matches -- and `rm -rf "$SKILL_DEST"` deleted the
+    # checkout, uncommitted work included, with exit 0.
+    _link(fake_home.path / ".claude", tmp_path / "dotfiles")
+    checkout = _skill_dest(fake_home.path)
+    uncommitted = _checkout_with_uncommitted_work(checkout)
+
+    result = _run_installer(checkout / "scripts" / "install.sh", fake_home.path)
+
+    assert result.returncode != 0
+    _assert_checkout_intact(checkout, uncommitted)
+
+
+def test_a_checkout_elsewhere_under_a_symlinked_claude_dir_refuses(
+    fake_home: FakeHome,
+    tmp_path: Path,
+):
+    # A checkout under ~/.claude that is no destination is refused when
+    # ~/.claude is a real directory; a symlinked ~/.claude must not change
+    # that. Nothing overlaps here, so only the ~/.claude guard can refuse.
+    _link(fake_home.path / ".claude", tmp_path / "dotfiles")
+    checkout = fake_home.path / ".claude" / "plugins" / "cache" / "semantic-twins"
+    uncommitted = _checkout_with_uncommitted_work(checkout)
+
+    result = _run_installer(checkout / "scripts" / "install.sh", fake_home.path)
+
+    assert result.returncode != 0
+    assert "must be run from the repository checkout" in result.stderr
+    _assert_checkout_intact(checkout, uncommitted)
+
+
+@pytest.mark.parametrize("below", ["", "clone"], ids=["at-dest", "below-dest"])
+def test_a_checkout_at_or_below_a_destination_behind_a_symlinked_parent_refuses(
+    fake_home: FakeHome,
+    tmp_path: Path,
+    below: str,
+):
+    # ~/.claude is a real directory, but ~/.claude/skills links elsewhere, so
+    # the checkout is not under ~/.claude at all. Only the overlap check
+    # stands between `rm -rf "$SKILL_DEST"` and a checkout at the destination
+    # or cloned into a directory below it.
+    _link(fake_home.path / ".claude" / "skills", tmp_path / "skills-elsewhere")
+    checkout = _skill_dest(fake_home.path) / below
+    uncommitted = _checkout_with_uncommitted_work(checkout)
+
+    result = _run_installer(checkout / "scripts" / "install.sh", fake_home.path)
+
+    assert result.returncode != 0
+    assert "overlaps the checkout" in result.stderr
+    _assert_checkout_intact(checkout, uncommitted)
+
+
+@pytest.mark.parametrize(
+    ("linked_dir", "source"),
+    [
+        ("agents", "agents/semantic-twin-hunter.md"),
+        ("skills", "skills/semantic-twins/SKILL.md"),
+    ],
+)
+def test_a_destination_inside_the_checkout_refuses(
+    fake_home: FakeHome,
+    tmp_path: Path,
+    linked_dir: str,
+    source: str,
+):
+    # The other direction: the checkout lives elsewhere, but a destination
+    # directory under ~/.claude links into the checkout. The destination is
+    # then the checkout's own source, and its `rm -rf` deletes it.
+    checkout = tmp_path / "checkout"
+    _copy_real_checkout(checkout)
+    _link(fake_home.path / ".claude" / linked_dir, checkout / linked_dir)
+    marker = (checkout / source).read_text()
+
+    result = _run_installer(checkout / "scripts" / "install.sh", fake_home.path)
+
+    assert result.returncode != 0
+    assert "overlaps the checkout" in result.stderr
+    assert (checkout / source).read_text() == marker
+
+
+def test_a_checkout_at_the_destination_run_in_other_letter_case_refuses(
+    fake_home: FakeHome,
+):
+    # On a case-insensitive filesystem ~/.CLAUDE is ~/.claude, but `pwd -P`
+    # keeps the case it was handed. Run through ~/.CLAUDE, the checkout's
+    # path did not start with the spelling ~/.claude, and it was deleted.
+    _skip_unless_case_insensitive(fake_home.path)
+    checkout = _skill_dest(fake_home.path)
+    uncommitted = _checkout_with_uncommitted_work(checkout)
+    install_sh = (
+        fake_home.path / ".CLAUDE" / "skills" / "semantic-twins" / "scripts"
+    ) / "install.sh"
+
+    result = _run_installer(install_sh, fake_home.path)
+
+    assert result.returncode != 0
+    _assert_checkout_intact(checkout, uncommitted)
+
+
+def test_a_checkout_behind_a_symlinked_parent_run_in_other_letter_case_refuses(
+    fake_home: FakeHome,
+    tmp_path: Path,
+):
+    # The same for the overlap check on its own: ~/.claude/skills links into
+    # "dotfiles", and the installer is run through "DOTFILES".
+    _skip_unless_case_insensitive(tmp_path)
+    _link(fake_home.path / ".claude" / "skills", tmp_path / "dotfiles")
+    checkout = _skill_dest(fake_home.path)
+    uncommitted = _checkout_with_uncommitted_work(checkout)
+    install_sh = tmp_path / "DOTFILES" / "semantic-twins" / "scripts" / "install.sh"
+
+    result = _run_installer(install_sh, fake_home.path)
+
+    assert result.returncode != 0
+    assert "overlaps the checkout" in result.stderr
+    _assert_checkout_intact(checkout, uncommitted)
+
+
+def test_a_checkout_elsewhere_installs_through_a_symlinked_claude_dir(
+    fake_home: FakeHome,
+    tmp_path: Path,
+):
+    # A dotfiles-linked ~/.claude is a supported setup: with the checkout
+    # outside it, nothing overlaps and the install goes through.
+    _link(fake_home.path / ".claude", tmp_path / "dotfiles")
+    checkout = tmp_path / "checkout"
+    _copy_real_checkout(checkout)
+
+    result = _run_installer(checkout / "scripts" / "install.sh", fake_home.path)
+
+    assert result.returncode == 0, result.stderr
+    assert (
+        _skill_dest(fake_home.path).resolve()
+        == (checkout / "skills" / "semantic-twins").resolve()
+    )
+
+
+@pytest.mark.parametrize("second_mode", ["symlink", "copy"])
+def test_reinstalling_over_a_symlink_deployment_succeeds(
+    fake_home: FakeHome,
+    tmp_path: Path,
+    second_mode: str,
+):
+    # After a symlink-mode install both destinations are symlinks into the
+    # checkout. `rm -rf` removes such a link without following it, so the
+    # overlap check must not look through it -- or every re-install would be
+    # refused as an overlap.
+    checkout = tmp_path / "checkout"
+    _copy_real_checkout(checkout)
+    install_sh = checkout / "scripts" / "install.sh"
+    first = _run_installer(install_sh, fake_home.path, "--mode", "symlink")
+    assert first.returncode == 0, first.stderr
+
+    result = _run_installer(install_sh, fake_home.path, "--mode", second_mode)
+
+    assert result.returncode == 0, result.stderr
+    assert (checkout / "skills" / "semantic-twins" / "SKILL.md").is_file()
+    assert (checkout / "agents" / "semantic-twin-hunter.md").is_file()
+
+
+def test_reinstalling_over_a_pre_plugin_deployment_succeeds(
+    fake_home: FakeHome,
+    tmp_path: Path,
+):
+    # Before the plugin layout, symlink mode linked $SKILL_DEST to the
+    # checkout root itself. Followed, that link makes the destination the
+    # checkout -- but `rm -rf` removes only the link, so the upgrade must go
+    # through and leave the checkout alone.
+    checkout = tmp_path / "checkout"
+    uncommitted = _checkout_with_uncommitted_work(checkout)
+    _link(_skill_dest(fake_home.path), checkout)
+
+    result = _run_installer(checkout / "scripts" / "install.sh", fake_home.path)
+
+    assert result.returncode == 0, result.stderr
+    _assert_checkout_intact(checkout, uncommitted)
+    assert (
+        Path(os.readlink(_skill_dest(fake_home.path)))
+        == (checkout / "skills" / "semantic-twins").resolve()
+    )
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root bypasses directory permission checks",
+)
+def test_a_destination_that_cannot_be_resolved_stops_the_install_untouched(
+    fake_home: FakeHome,
+    tmp_path: Path,
+):
+    # When a destination's parent cannot be resolved, the overlap check has
+    # no answer. The install must stop before it deletes anything rather
+    # than carry on with a made-up path that overlaps nothing.
+    checkout = tmp_path / "checkout"
+    _copy_real_checkout(checkout)
+    install_sh = checkout / "scripts" / "install.sh"
+    first = _run_installer(install_sh, fake_home.path, "--mode", "copy")
+    assert first.returncode == 0, first.stderr
+    agents_dir = fake_home.path / ".claude" / "agents"
+    agents_dir.chmod(0o000)
+    try:
+        result = _run_installer(install_sh, fake_home.path, "--mode", "symlink")
+    finally:
+        agents_dir.chmod(0o755)
+
+    assert result.returncode != 0
+    assert not _skill_dest(fake_home.path).is_symlink()
 
 
 def test_copy_mode_deploys_scripts_directory_with_only_inventory(fake_home: FakeHome):
